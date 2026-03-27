@@ -1,0 +1,90 @@
+// Reusable Jenkins pipeline template with quality gates and parallel stages
+// Adapt per project - this is the pattern, not a one-size-fits-all
+
+pipeline {
+    agent { label 'k8s-agent' }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    environment {
+        APP_NAME    = 'my-service'
+        REGISTRY    = 'registry.example.com'
+        IMAGE_TAG   = "${env.BRANCH_NAME}-${env.BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Quality Gates') {
+            parallel {
+                stage('Lint') {
+                    steps {
+                        sh 'make lint'
+                    }
+                }
+                stage('Unit Tests') {
+                    steps {
+                        sh 'make test-unit'
+                    }
+                    post {
+                        always {
+                            junit 'reports/unit/*.xml'
+                        }
+                    }
+                }
+                stage('Security Scan') {
+                    steps {
+                        sh 'make security-scan'
+                    }
+                }
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh "docker build -t ${REGISTRY}/${APP_NAME}:${IMAGE_TAG} ."
+            }
+        }
+
+        stage('Integration Tests') {
+            steps {
+                sh 'make test-integration'
+            }
+        }
+
+        stage('Push Image') {
+            when { branch 'main' }
+            steps {
+                sh "docker push ${REGISTRY}/${APP_NAME}:${IMAGE_TAG}"
+            }
+        }
+
+        stage('Deploy to Staging') {
+            when { branch 'main' }
+            steps {
+                sh "kubectl set image deployment/${APP_NAME} ${APP_NAME}=${REGISTRY}/${APP_NAME}:${IMAGE_TAG} -n staging"
+                sh "kubectl rollout status deployment/${APP_NAME} -n staging --timeout=120s"
+            }
+        }
+    }
+
+    post {
+        failure {
+            echo "Build failed - check logs"
+        }
+        success {
+            echo "Build succeeded - ${APP_NAME}:${IMAGE_TAG}"
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
